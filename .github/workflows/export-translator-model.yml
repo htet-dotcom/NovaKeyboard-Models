@@ -1,0 +1,49 @@
+name: Export MyanmarTranslator INT8 ONNX
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "tools/export_myanmar_translator_onnx.py"
+      - ".github/workflows/export-translator-model.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  export-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install export dependencies (CPU)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "transformers<5.0.0" safetensors sentencepiece onnx onnxruntime huggingface_hub
+
+      - name: Export INT8 ONNX artifacts
+        run: |
+          python tools/export_myanmar_translator_onnx.py --output-dir dist/myanmar_translator
+          ls -lh dist/myanmar_translator
+
+      - name: Publish GitHub Release translator-model-v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="translator-model-v1"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/myanmar_translator/* --clobber
+          else
+            gh release create "$TAG" dist/myanmar_translator/* \
+              --title "MyanmarTranslator-210M-Pro INT8 ONNX (v1)" \
+              --notes "Exported INT8 ONNX artifacts for NovaKeyboard offline Myanmar <-> English translation from freococo/MyanmarTranslator-210M-Pro (Apache-2.0)."
+          fi
