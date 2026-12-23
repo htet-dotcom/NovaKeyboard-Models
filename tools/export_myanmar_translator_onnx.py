@@ -40,6 +40,8 @@ class EncoderWrapper(nn.Module):
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         if hasattr(self.model, "encode"):
             out = self.model.encode(input_ids)
+            if isinstance(out, (tuple, list)):
+                out = out[0]
             return out.last_hidden_state if hasattr(out, "last_hidden_state") else out
         enc = self.model.get_encoder()
         out = enc(input_ids=input_ids)
@@ -53,7 +55,14 @@ class DecoderWrapper(nn.Module):
 
     def forward(self, decoder_input_ids: torch.Tensor, encoder_hidden_states: torch.Tensor) -> torch.Tensor:
         if hasattr(self.model, "decode"):
-            out = self.model.decode(decoder_input_ids, encoder_hidden_states)
+            sig = inspect.signature(self.model.decode)
+            if len(sig.parameters) >= 3:
+                # Unpadded batch=1 inference: attend to all encoder positions.
+                out = self.model.decode(decoder_input_ids, encoder_hidden_states, None)
+            else:
+                out = self.model.decode(decoder_input_ids, encoder_hidden_states)
+            if isinstance(out, (tuple, list)):
+                out = out[0]
             return out.logits if hasattr(out, "logits") else out
         out = self.model(
             decoder_input_ids=decoder_input_ids,
