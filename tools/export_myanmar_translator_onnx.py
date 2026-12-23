@@ -93,25 +93,35 @@ def export_vocab(sp_model_path: Path, out_path: Path) -> None:
 
 
 def patch_and_load_model(model_dir: Path, config_dict: dict) -> nn.Module:
-    # First try standard HuggingFace loading with a temp copy if is_encoder_decoder collides.
+    import re
     config_file = model_dir / "config.json"
     orig_config_text = config_file.read_text(encoding="utf-8") if config_file.is_file() else None
+    patched = dict(config_dict)
+    for k in ("is_encoder_decoder", "tie_word_embeddings"):
+        patched.pop(k, None)
     try:
-        if orig_config_text is not None and "is_encoder_decoder" in config_dict:
-            patched = dict(config_dict)
-            patched.pop("is_encoder_decoder", None)
-            config_file.write_text(json.dumps(patched, indent=2), encoding="utf-8")
-
-        for cls in (AutoModelForSeq2SeqLM, AutoModel):
-            try:
-                print(f"Trying {cls.__name__}.from_pretrained...")
-                return cls.from_pretrained(
-                    str(model_dir),
-                    trust_remote_code=True,
-                    dtype=torch.float32,
-                ).eval()
-            except Exception as exc:
-                print(f"{cls.__name__} failed: {exc}")
+        for _ in range(10):
+            if orig_config_text is not None:
+                config_file.write_text(json.dumps(patched, indent=2), encoding="utf-8")
+            last_exc: Exception | None = None
+            for cls in (AutoModelForSeq2SeqLM, AutoModel):
+                try:
+                    print(f"Trying {cls.__name__}.from_pretrained...")
+                    return cls.from_pretrained(
+                        str(model_dir),
+                        trust_remote_code=True,
+                        dtype=torch.float32,
+                    ).eval()
+                except Exception as exc:
+                    print(f"{cls.__name__} failed: {exc}")
+                    last_exc = exc
+            if last_exc is not None:
+                m = re.search(r"multiple values for keyword argument '([^']+)'", str(last_exc))
+                if m and m.group(1) in patched:
+                    print(f"Removing colliding config key: {m.group(1)}")
+                    patched.pop(m.group(1), None)
+                    continue
+            break
     finally:
         if orig_config_text is not None:
             config_file.write_text(orig_config_text, encoding="utf-8")
