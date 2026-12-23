@@ -52,18 +52,24 @@ class DecoderWrapper(nn.Module):
     def __init__(self, model: nn.Module) -> None:
         super().__init__()
         self.model = model
+        self._decode_takes_mask = (
+            hasattr(model, "decode") and len(inspect.signature(model.decode).parameters) >= 3
+        )
 
     def forward(self, decoder_input_ids: torch.Tensor, encoder_hidden_states: torch.Tensor) -> torch.Tensor:
         if hasattr(self.model, "decode"):
-            sig = inspect.signature(self.model.decode)
-            if len(sig.parameters) >= 3:
+            if self._decode_takes_mask:
                 # Unpadded batch=1 inference: attend to all encoder positions.
                 out = self.model.decode(decoder_input_ids, encoder_hidden_states, None)
             else:
                 out = self.model.decode(decoder_input_ids, encoder_hidden_states)
             if isinstance(out, (tuple, list)):
                 out = out[0]
-            return out.logits if hasattr(out, "logits") else out
+            if hasattr(out, "logits"):
+                return out.logits
+            if hasattr(self.model, "lm_head") and out.shape[-1] == getattr(self.model, "d_model", out.shape[-1]):
+                return self.model.lm_head(out)
+            return out
         out = self.model(
             decoder_input_ids=decoder_input_ids,
             encoder_outputs=(encoder_hidden_states,),
@@ -223,6 +229,19 @@ def main() -> None:
     dummy_hidden = torch.zeros((1, dummy_src.shape[1], d_model), dtype=torch.float32)
 
     ek = onnx_export_kwargs(args.opset)
+
+    # Replace F.rms_norm (aten::rms_norm, unsupported in ONNX opset 17) with
+    # equivalent opset-17-compatible math so Android ORT executes it everywhere.
+    import torch.nn.functional as F
+
+    def _onnx_rms_norm(x: torch.Tensor, normalized_shape, weight=None, eps=None) -> torch.Tensor:
+        e = float(eps) if eps is not None else 1e-6
+        dims = tuple(range(-len(normalized_shape), 0))
+        y = x * torch.rsqrt(x.pow(2).mean(dim=dims, keepdim=True) + e)
+        return y * weight if weight is not None else y
+
+    if hasattr(F, "rms_norm"):
+        F.rms_norm = _onnx_rms_norm
 
     # Smoke test wrapper outputs before tracing.
     with torch.no_grad():
