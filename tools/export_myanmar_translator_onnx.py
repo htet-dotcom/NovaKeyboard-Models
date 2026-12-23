@@ -14,14 +14,17 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import inspect
 import json
 from pathlib import Path
+import sys
 
 import torch
 import torch.nn as nn
 from huggingface_hub import snapshot_download
 from onnxruntime.quantization import QuantType, quantize_dynamic
+from safetensors.torch import load_file as load_safetensors
 import sentencepiece as spm
 from transformers import AutoModel, AutoModelForSeq2SeqLM
 
@@ -89,18 +92,56 @@ def export_vocab(sp_model_path: Path, out_path: Path) -> None:
             f.write(f"{piece}\t{score:.6f}\t{ptype}\n")
 
 
-def load_model(model_dir: Path) -> nn.Module:
-    for cls in (AutoModelForSeq2SeqLM, AutoModel):
-        try:
-            print(f"Trying {cls.__name__}.from_pretrained...")
-            return cls.from_pretrained(
-                str(model_dir),
-                trust_remote_code=True,
-                torch_dtype=torch.float32,
-            ).eval()
-        except Exception as exc:
-            print(f"{cls.__name__} failed: {exc}")
-    raise RuntimeError("Could not load model with AutoModelForSeq2SeqLM or AutoModel")
+def patch_and_load_model(model_dir: Path, config_dict: dict) -> nn.Module:
+    # First try standard HuggingFace loading with a temp copy if is_encoder_decoder collides.
+    config_file = model_dir / "config.json"
+    orig_config_text = config_file.read_text(encoding="utf-8") if config_file.is_file() else None
+    try:
+        if orig_config_text is not None and "is_encoder_decoder" in config_dict:
+            patched = dict(config_dict)
+            patched.pop("is_encoder_decoder", None)
+            config_file.write_text(json.dumps(patched, indent=2), encoding="utf-8")
+
+        for cls in (AutoModelForSeq2SeqLM, AutoModel):
+            try:
+                print(f"Trying {cls.__name__}.from_pretrained...")
+                return cls.from_pretrained(
+                    str(model_dir),
+                    trust_remote_code=True,
+                    dtype=torch.float32,
+                ).eval()
+            except Exception as exc:
+                print(f"{cls.__name__} failed: {exc}")
+    finally:
+        if orig_config_text is not None:
+            config_file.write_text(orig_config_text, encoding="utf-8")
+
+    # Fallback: directly import configuration_myanmartranslator.py & modeling_myanmartranslator.py
+    cfg_py = model_dir / "configuration_myanmartranslator.py"
+    mod_py = model_dir / "modeling_myanmartranslator.py"
+    if cfg_py.is_file() and mod_py.is_file():
+        print("Falling back to direct module import...")
+        sys.path.insert(0, str(model_dir))
+        cfg_mod = importlib.import_module("configuration_myanmartranslator")
+        mdl_mod = importlib.import_module("modeling_myanmartranslator")
+        cfg_cls = next(
+            v for k, v in vars(cfg_mod).items()
+            if isinstance(v, type) and k.endswith("Config") and k != "PretrainedConfig"
+        )
+        mdl_cls = next(
+            v for k, v in vars(mdl_mod).items()
+            if isinstance(v, type) and issubclass(v, nn.Module) and "For" in k or (isinstance(v, type) and k.endswith("Model") and k != "PreTrainedModel")
+        )
+        patched = dict(config_dict)
+        patched.pop("is_encoder_decoder", None)
+        cfg = cfg_cls(**patched)
+        model = mdl_cls(cfg)
+        state = load_safetensors(str(model_dir / "model.safetensors"))
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        print(f"Loaded safetensors: missing={len(missing)}, unexpected={len(unexpected)}")
+        return model.float().eval()
+
+    raise RuntimeError("Could not load model")
 
 
 def onnx_export_kwargs(opset: int) -> dict:
@@ -124,19 +165,24 @@ def main() -> None:
     model_dir = args.model_dir
     if model_dir is None:
         print(f"Downloading {args.model_id}...")
-        model_dir = Path(snapshot_download(repo_id=args.model_id))
-
-    print(f"Files in {model_dir}:")
-    for p in sorted(model_dir.rglob("*")):
-        if p.is_file():
-            print(f"  {p.relative_to(model_dir)} ({p.stat().st_size} bytes)")
-
-    model = load_model(model_dir)
-    print(f"Loaded model class: {type(model).__name__}")
+        model_dir = Path(snapshot_download(repo_id=args.model_id, ignore_patterns=["checkpoint-*"]))
 
     config_path = model_dir / "config.json"
     config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
-    print(f"Config keys: {sorted(config.keys())}")
+    print("config.json:", json.dumps(config, indent=2))
+
+    # Print modeling method signatures for quick diagnostics if export fails.
+    mod_py = model_dir / "modeling_myanmartranslator.py"
+    if mod_py.is_file():
+        print("--- modeling_myanmartranslator.py ---")
+        print(mod_py.read_text(encoding="utf-8")[:6000])
+        print("--- end snippet ---")
+
+    model = patch_and_load_model(model_dir, config)
+    print(f"Loaded model class: {type(model).__name__}")
+    for m in ("encode", "decode", "forward", "get_encoder"):
+        if hasattr(model, m):
+            print(f"  {m}{inspect.signature(getattr(model, m))}")
 
     d_model = int(config.get("d_model", 768))
     vocab_size = int(config.get("vocab_size", 65664))
@@ -158,6 +204,14 @@ def main() -> None:
     dummy_hidden = torch.zeros((1, dummy_src.shape[1], d_model), dtype=torch.float32)
 
     ek = onnx_export_kwargs(args.opset)
+
+    # Smoke test wrapper outputs before tracing.
+    with torch.no_grad():
+        enc_test = EncoderWrapper(model)(dummy_src)
+        print(f"Encoder output shape: {tuple(enc_test.shape)}, dtype: {enc_test.dtype}")
+        dec_test = DecoderWrapper(model)(dummy_tgt, enc_test)
+        print(f"Decoder output shape: {tuple(dec_test.shape)}, dtype: {dec_test.dtype}")
+        dummy_hidden = enc_test
 
     print("Exporting encoder ONNX...")
     torch.onnx.export(
